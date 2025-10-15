@@ -1,0 +1,415 @@
+---
+title: "ACTL Stats Analysis"
+author: "Omar Amin"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+# Data preparation and Technical Adequacy
+
+```{r}
+library(car)
+library(tidyverse)
+
+df <- read.csv("Car_claims.csv") %>%
+  rename_with(tolower) %>%
+  rename(claim_amount = claims) %>%
+  select(-id) # remove id since it is not necessary predictor
+
+df <- df %>%
+  mutate(across(where(is.character), as.factor),
+         across(c(outcome, vehicle_ownership, married, children), as.factor))
+
+# check NAs
+colSums(is.na(df))
+df <- df %>% drop_na() # drop na to not introduce bias via imputing
+
+# check multicollinearity
+vif_model1 = lm(as.numeric(outcome) ~ . - claim_amount, data=df)
+vif(vif_model1) # with all data
+vif_model2 = lm(as.numeric(outcome) ~ . - claim_amount - age, data=df)
+vif(vif_model2) # without age due to its high VIF
+
+# new dataset without age due its high VIF
+df <- df %>% select(-age)
+```
+# Frequency Model
+
+Note that this final frequency model includes past_accidents (after forward and backward stepwise selection), however due to its counter-intuitive negative coefficient as explained in the report we will remove it and solve the issue with a premium loading table based on past accidents as is described later in this code.
+
+Both outputs for the frequency model are showed, showing the negative coefficient for past_accidents and the final model excludes past_accidents.
+
+```{r}
+full_freq_model = glm(outcome ~ . - claim_amount, 
+                      family=binomial(link="logit"), data = df)
+null_freq_model = glm(outcome ~ 1, family=binomial(link="logit"), data = df)
+
+# Forward and backward selection
+freq_backward = step(full_freq_model, direction="backward", trace=0)
+freq_forward = step(null_freq_model, direction="forward", 
+                    scope=formula(full_freq_model), trace=0)
+
+formula(freq_backward); formula(freq_forward) # they both give the same model!
+
+# credit_score is not used in new model (so drop), but annual_mileage is used
+df_final <- df %>%
+  select(-credit_score)
+
+model_freq = freq_backward
+summary(model_freq) # shows negative coefficient for past_accidents
+
+final_model_freq = update(freq_backward, . ~ . - past_accidents) # save final frequency model used
+summary(final_model_freq)
+```
+
+## Checking Interaction Terms for Frequency Model
+
+So many two way and three way interaction terms were tested using AIC and the Likelihood Ratio Test (LRT) and eventhough some for example in the one in the code chunk were statistically significant like in the LRT the decrease in the AIC was not enough to justify concluding that it is a meaningful predictor. Therefore, on the principle of model parsimony no interaction terms were included in the frequency model.
+
+```{r}
+# 1. Create a new model that includes the interaction term
+model_freq_interaction <- update(final_model_freq, . ~ . + driving_experience:children:annual_mileage)
+
+# 2. Compare the AIC values. A lower AIC is better.
+cat("AIC of Main Effects Model:", AIC(final_model_freq), "\n")
+cat("AIC of Interaction Model:", AIC(model_freq_interaction), "\n")
+
+# 3. Use an LRT to check if the improvement is statistically significant
+anova(final_model_freq, model_freq_interaction, test = "Chisq")
+```
+
+
+# Severity Model
+
+## Comapring Gamma and Log-normal distribution for Severity GLM distribution
+
+```{r}
+library(tidyverse)
+
+claims_only_df <- df %>% 
+  filter(outcome == 1) %>% 
+  select(-outcome)
+
+# Fit the Gamma model
+model_sev_gamma_full <- glm(claim_amount ~ .,
+                            family = Gamma(link = "log"), 
+                            data = claims_only_df)
+# Fit the Lognormal-equivalent model (Gaussian GLM on log-response)
+model_sev_lognorm_full <- glm(log(claim_amount) ~ ., 
+                              family = gaussian, 
+                              data = claims_only_df)
+
+# Perform AIC/BIC Comparison
+cat("--- Corrected AIC & BIC Comparison ---\n\n")
+
+# Get AIC and BIC of Gamma
+aic_gamma <- AIC(model_sev_gamma_full)
+bic_gamma <- BIC(model_sev_gamma_full)
+cat("Gamma Model AIC:", aic_gamma, "\n")
+cat("Gamma Model BIC:", bic_gamma, "\n\n")
+
+correction_factor <- sum(log(claims_only_df$claim_amount))
+loglik_lognormal_corrected <- as.numeric(logLik(model_sev_lognorm_full)) - correction_factor
+
+# Calculated corrected AIC and BIC
+k_lognormal <- length(coef(model_sev_lognorm_full)) + 1
+n_obs <- nrow(claims_only_df)
+
+aic_lognormal_corrected <- -2 * loglik_lognormal_corrected + 2 * k_lognormal
+bic_lognormal_corrected <- -2 * loglik_lognormal_corrected + k_lognormal * log(n_obs)
+
+cat("Corrected Lognormal Model AIC:", aic_lognormal_corrected, "\n")
+cat("Corrected Lognormal Model BIC:", bic_lognormal_corrected, "\n\n")
+
+# Conclusion
+if (aic_gamma < aic_lognormal_corrected) {
+  cat("Conclusion: After correction, the Gamma distribution provides a better fit.\n")
+} else {
+  cat("Conclusion: After correction, the Lognormal distribution provides a better fit.\n")
+}
+
+# test MSE comparison of Gamma and Log-normal model
+
+set.seed(123)
+train_indices <- createDataPartition(claims_only_df$claim_amount, p = 0.8, list = FALSE)
+train_df <- claims_only_df[train_indices, ]
+test_df  <- claims_only_df[-train_indices, ]
+
+model_gamma_train <- glm(claim_amount ~ .,
+                         family = Gamma(link = "log"),
+                         data = train_df)
+model_lognormal_train <- glm(log(claim_amount) ~ .,
+                             family = gaussian(link = "identity"),
+                             data = train_df)
+
+predictions_gamma <- predict(model_gamma_train, newdata = test_df, type = "response")
+predictions_lognormal <- exp(predict(model_lognormal_train, newdata = test_df, type = "response"))
+actual_claim_amounts <- test_df$claim_amount
+
+# Calculate MSE and RMSE for the Gamma model
+mse_gamma <- mean((predictions_gamma - actual_claim_amounts)^2)
+rmse_gamma <- sqrt(mse_gamma)
+
+# Calculate MSE and RMSE for the Lognormal model
+mse_lognormal <- mean((predictions_lognormal - actual_claim_amounts)^2)
+rmse_lognormal <- sqrt(mse_lognormal)
+
+# --- 6. DISPLAY THE FINAL COMPARISON ---
+cat("--- Predictive Performance on Unseen Test Set ---\n\n")
+cat("Gamma Model RMSE:    ", rmse_gamma, "\n")
+cat("Lognormal Model RMSE:", rmse_lognormal, "\n\n")
+
+if (rmse_gamma < rmse_lognormal) {
+  cat("Conclusion: The Gamma model has better predictive performance on unseen data.\n")
+} else {
+  cat("Conclusion: The Lognormal model has better predictive performance on unseen data.\n")
+}
+```
+
+
+```{r}
+# train data only on if there are claims
+claims_only_df <- df %>% filter(outcome == 1) %>% select(-outcome)
+
+# Forward and backward selection
+full_sev_model = glm(claim_amount ~ . , 
+                      family=Gamma(link="log"), data = claims_only_df)
+null_sev_model = glm(claim_amount ~ 1, family=Gamma(link="log"), data = claims_only_df)
+
+sev_backward = step(full_sev_model, direction="backward", trace=0)
+sev_forward = step(null_sev_model, direction="forward", 
+                    scope=formula(full_sev_model), trace=0)
+
+formula(sev_backward); formula(sev_forward) # they give different models
+
+# The tiebreaker will be using stepwise selection with direction = "both"
+# so it considers all of the best combinations and it agrees with backward
+sev_fullstep = step(full_sev_model, direction="both", trace=0)
+formula(sev_fullstep) # same as backward
+
+final_model_sev = sev_backward # save final severity model with "backward"
+summary(final_model_sev)
+```
+
+## Checking interaction terms for severity model
+
+So many two way and three way interaction terms were tested using AIC and the Likelihood Ratio Test (LRT) for all permutations of predictors and their interactions they were not statistically significant by LRT and the AIC of the interaciton mdoels increased therefore only the main effects model will be used and no interactions.
+
+```{r}
+# 1. Create a new model that includes the interaction term
+model_sev_interaction <- update(final_model_sev, . ~ . + vehicle_type:driving_experience)
+
+# 2. Compare the AIC values. A lower AIC is better.
+cat("AIC of Main Effects Model:", AIC(final_model_sev), "\n")
+cat("AIC of Interaction Model:", AIC(model_sev_interaction), "\n")
+
+# 3. Use an LRT to check if the improvement is statistically significant
+anova(final_model_sev, model_sev_interaction, test = "Chisq")
+```
+
+
+### Checking outliers via Cook's Distance for models
+
+The cooks distances are both very low confirming our model is robust and not very influenced by outliers FOR BOTH frequency and severity models.
+
+```{r}
+plot(final_model_freq, which = 4) # frequency model
+plot(final_model_sev, which = 4) # severity model
+```
+
+# Premium Loading Table Cross-Validation Optimisation for Past Accidents
+
+To replace the past_accidents predictor. I tried PCA to combine past_accidents and speeding_vioations into one robust risk_score predictor and it didn't solve the problem of the negative coefficient and I tried to create a risk_score predictor using and additional GLM of past_accidents and speeding_violations and it also did not fix the issue.
+
+The final appropriate approach that I considered was a separate premium loading table applied if the policyholder has had past_accidents and as a result it didn't need to be included in the GLM models.
+
+A key assumption was made that the accident loading factors must be monotonically increasing for the number of past accidents the policy holder has experienced. Loading's are only created for 1 accident, 2 accidents and 3+ accidents in order not to over fit the data too much.
+
+* The code takes a while to run because of all of the grid of premium loading's.
+
+The results from the output shows that a premium loading for 1 accident is times 1.1, however for 2 and 3+ accidents there is no additional loading (output of times 1). So to stick to the assumption that is that the loading's should be monotonically increasing (as that makes intuitive sense as we need to reflect that extra risk of someone who has had a lot of past_accidents) an additional loading of times 1.05 was applied for 2 accidents and a further additional times 1.05 for 3+ accidents. These results are summarised below.
+
+Therefore the premium loading for 1 accident is times 1.1, loading for 2 accidents is an additional times 1.05 (so total loading of 1.155), and loading for 3+ accidents is an additional times 1.05 (so total loading of 1.21275).
+
+It was confirmed that this decision was better to use additional increments of times 1.05 instead of keeping it level after 1 accident by computing the RMSE on unseen data for both premium loading values and from the next code chunk from this one the additional increments of times 1.05 had a lower test RMSE. Therefore, the increments of times 1.05 was kept in the model.
+
+```{r}
+library(tidyverse)
+library(caret)
+
+df_original <- read_csv("Car_claims.csv") %>%
+  rename_with(tolower) %>%
+  rename(claim_amount = claims) %>%
+  select(-id, -age)
+df <- df_original %>% drop_na() %>%
+  mutate(across(where(is.character), as.factor),
+         across(c(outcome, vehicle_ownership, married, children), as.factor))
+
+# Create the main train and test split data with a seed of 123
+set.seed(123)
+train_indices <- createDataPartition(df$outcome, p = 0.8, list = FALSE)
+train_df <- df[train_indices, ]
+test_df  <- df[-train_indices, ]
+
+# Defined monotonically increasing constrained grid of loading factors for testing
+loading_grid <- expand.grid(
+  load_1_acc = seq(1.1, 2.0, by = 0.05),       # Test base loadings from +10% to +100%
+  increment_2 = seq(1.0, 1.5, by = 0.05),    # Test increments from 0% to +50%
+  increment_3 = seq(1.0, 1.5, by = 0.05)     # Test increments from 0% to +50%
+)
+
+# Run K-fold cross validation where K=5 on the data and compare RMSE
+cat("Starting constrained cross-validation to find optimal monotonic loadings...\n")
+set.seed(1)
+cv_folds <- createFolds(train_df$outcome, k = 5, list = TRUE, returnTrain = FALSE)
+loading_grid$avg_rmse <- NA # Create a column to store results
+
+# Loop through every combination of monotonic loadings in our grid
+for (i in 1:nrow(loading_grid)) {
+  
+  params_to_test <- loading_grid[i, ]
+  fold_rmses <- numeric(length(cv_folds)) # Store average RMSE for each fold
+  
+  # The inner cross-validation loop
+  for (j in 1:length(cv_folds)) {
+    cv_val_indices <- cv_folds[[j]]
+    cv_val_df <- train_df[cv_val_indices, ]
+    cv_train_df <- train_df[-cv_val_indices, ]
+    
+    # Train models on the CV training set
+    base_freq_cv <- glm(outcome ~ . - claim_amount - past_accidents, family = binomial, data = cv_train_df)
+    claims_only_cv <- cv_train_df %>% filter(outcome == 1)
+    sev_model_cv <- glm(claim_amount ~ gender + driving_experience + vehicle_ownership, family = Gamma(link="log"), data = claims_only_cv)
+    
+    # Predict on the CV validation set
+    base_freq_preds_cv <- predict(base_freq_cv, newdata = cv_val_df, type = "response")
+    sev_preds_cv <- predict(sev_model_cv, newdata = cv_val_df, type = "response")
+    
+    # Apply the CURRENT MONOTONIC loadings being tested
+    loading_fn_cv <- function(n) {
+      if (n == 0) return(1.0)
+      load_1 <- params_to_test$load_1_acc
+      load_2 <- load_1 * params_to_test$increment_2
+      load_3_plus <- load_2 * params_to_test$increment_3
+      
+      if (n == 1) return(load_1)
+      if (n == 2) return(load_2)
+      return(load_3_plus)
+    }
+    multipliers_cv <- sapply(cv_val_df$past_accidents, loading_fn_cv)
+    
+    pp_preds_cv <- base_freq_preds_cv * sev_preds_cv * multipliers_cv
+    
+    # Calculate RMSE for this fold
+    fold_rmses[j] <- sqrt(mean((pp_preds_cv - cv_val_df$claim_amount)^2))
+  }
+  
+  # Store the average RMSE for this combination of loadings
+  loading_grid$avg_rmse[i] <- mean(fold_rmses)
+}
+
+# Find and display the optimal loading factors based on average RMSE
+optimal_params <- loading_grid[which.min(loading_grid$avg_rmse), ]
+
+cat("\n--- Optimal Monotonic Loadings Found via Constrained CV ---\n")
+print(optimal_params)
+
+# Calculate the final, explicit loading values
+final_load_1 <- optimal_params$load_1_acc
+final_load_2 <- optimal_params$load_1_acc * optimal_params$increment_2
+final_load_3_plus <- final_load_2 * optimal_params$increment_3
+
+cat("\n--- Final Derived Loading Table ---\n")
+cat("Loading for 1 Accident: ", round(final_load_1, 2), "\n")
+cat("Loading for 2 Accidents:", round(final_load_2, 2), "\n")
+cat("Loading for 3+ Accidents:", round(final_load_3_plus, 2), "\n")
+```
+
+## Testing RMSE on level loadings and x1.05 loadings after 1 accident
+
+This is the code chunk from the description of the test RMSE from the loadings as described in the text before the last code chunk.
+
+```{r}
+test_loadings_on_split <- function(loading_1, loading_2, loading_3plus) {
+  
+  cat("--- Testing Loadings: --- \n")
+  cat("1 Accident:", loading_1, "\n")
+  cat("2 Accidents:", loading_2, "\n")
+  cat("3+ Accidents:", loading_3plus, "\n\n")
+  
+  # Data Preperation
+  
+  # Load and prepare data
+  df_original <- read_csv("Car_claims.csv", show_col_types = FALSE) %>%
+    rename_with(tolower) %>%
+    rename(claim_amount = claims) %>%
+    select(-id, -age)
+  
+  df <- df_original %>% drop_na() %>%
+    mutate(across(where(is.character), as.factor),
+           across(c(outcome, vehicle_ownership, married, children), as.factor))
+           
+  # Define loading functions based on inputted arguements
+  get_accident_loading <- function(num_accidents) {
+    if (num_accidents == 0) return(1.0)
+    if (num_accidents == 1) return(loading_1)
+    if (num_accidents == 2) return(loading_2)
+    return(loading_3plus)
+  }
+
+  # Create the train and test split data
+  set.seed(1)
+  train_indices <- createDataPartition(df$outcome, p = 0.8, list = FALSE)
+  train_df <- df[train_indices, ]
+  test_df  <- df[-train_indices, ]
+
+  # Train the models on the train data
+  
+  # Train the frequency model WITHOUT past_accidents
+  base_model_freq_trained <- glm(
+    outcome ~ gender + driving_experience + vehicle_ownership + 
+              vehicle_year + married + children + annual_mileage + speeding_violations,
+    family = binomial, 
+    data = train_df
+  )
+
+  # Train the severity model
+  claims_only_train <- train_df %>% filter(outcome == 1)
+  final_model_sev_trained <- glm(
+    claim_amount ~ gender + driving_experience,
+    family = Gamma(link="log"),
+    data = claims_only_train
+  )
+
+  # Make predictions based on test data
+  base_freq_preds <- predict(base_model_freq_trained, newdata = test_df, type = "response")
+  sev_preds <- predict(final_model_sev_trained, newdata = test_df, type = "response")
+  
+  # Apply the defined loadings
+  accident_multipliers <- sapply(test_df$past_accidents, get_accident_loading)
+  final_pp_preds <- base_freq_preds * sev_preds * accident_multipliers
+
+  # Return RMSE
+  actual_claims_test <- test_df$claim_amount
+  rmse <- sqrt(mean((final_pp_preds - actual_claims_test)^2))
+  
+  cat("--- Final Result ---\n")
+  cat("RMSE on test set:", rmse, "\n")
+  
+  return(invisible(rmse)) # Return the value invisibly
+}
+
+
+# Example 1: Test the "smoothed" loadings from our discussion
+test_loadings_on_split(loading_1 = 1.1, 
+                       loading_2 = 1.1 * 1.05, 
+                       loading_3plus = 1.1 * 1.05 * 1.05)
+
+# Example 2: Test the flat loadings given from the K-fold code
+test_loadings_on_split(loading_1 = 1.1, 
+                       loading_2 = 1.1, 
+                       loading_3plus = 1.1)
+```
+
+As discussed the test RMSE for the incrementing by 1.05 loadings is lower than the flat loadings so it is safe to make the assumption about the monotonically increasing loadings.
+
